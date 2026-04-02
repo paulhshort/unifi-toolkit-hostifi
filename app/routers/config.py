@@ -53,6 +53,8 @@ class UniFiConnectionTest(BaseModel):
     client_count: Optional[int] = None
     site_name: Optional[str] = None
     controller_version: Optional[str] = None
+    controller_type: Optional[str] = None
+    is_unifi_os: Optional[bool] = None
     error: Optional[str] = None
 
 
@@ -76,6 +78,20 @@ class GatewayCheckResponse(BaseModel):
     # IPS settings (when available)
     ips_mode: Optional[str] = None  # "disabled", "ids", "ips", "ipsInline"
     ips_enabled: Optional[bool] = None
+
+
+class SiteInfo(BaseModel):
+    """Response model for a single UniFi site"""
+    name: str
+    desc: str
+    _id: str = ""
+    role: str = ""
+    num_sta: int = 0
+
+
+class SiteSwitchRequest(BaseModel):
+    """Request model for switching active site"""
+    site_id: str = Field(..., description="Site name/ID to switch to (e.g., 'default')")
 
 
 @router.post("/unifi", response_model=SuccessResponse)
@@ -126,8 +142,22 @@ async def save_unifi_config(
         result = await db.execute(select(UniFiConfig).where(UniFiConfig.id == 1))
         existing_config = result.scalar_one_or_none()
 
-        # is_unifi_os is auto-detected during connection, default to False for storage
+        # Auto-detect controller type by running a quick connection test
         is_unifi_os = config.is_unifi_os if config.is_unifi_os is not None else False
+        try:
+            detect_client = UniFiClient(
+                host=config.controller_url,
+                username=config.username,
+                password=config.password,
+                api_key=config.api_key,
+                site=config.site_id,
+                verify_ssl=config.verify_ssl
+            )
+            if await detect_client.connect():
+                is_unifi_os = detect_client.is_unifi_os
+                await detect_client.disconnect()
+        except Exception:
+            pass  # Keep the provided/default value
 
         if existing_config:
             # Update existing config
@@ -451,3 +481,94 @@ async def check_gateway_availability(
         )
     finally:
         await client.disconnect()
+
+
+@router.get("/sites", response_model=list)
+async def list_sites(
+    db: AsyncSession = Depends(get_db_session)
+):
+    """
+    List all sites available on the UniFi controller.
+    Requires a saved and working UniFi configuration.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+
+    result = await db.execute(select(UniFiConfig).where(UniFiConfig.id == 1))
+    config = result.scalar_one_or_none()
+
+    if not config:
+        raise HTTPException(status_code=404, detail="UniFi configuration not found")
+
+    password = None
+    api_key = None
+    try:
+        if config.password_encrypted:
+            password = decrypt_password(config.password_encrypted)
+        if config.api_key_encrypted:
+            api_key = decrypt_api_key(config.api_key_encrypted)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to decrypt credentials: {e}")
+
+    client = UniFiClient(
+        host=config.controller_url,
+        username=config.username,
+        password=password,
+        api_key=api_key,
+        site=config.site_id,
+        verify_ssl=config.verify_ssl
+    )
+
+    try:
+        connected = await client.connect()
+        if not connected:
+            raise HTTPException(status_code=502, detail="Failed to connect to UniFi controller")
+
+        sites = await client.get_sites()
+        # Add active flag so the UI knows which site is currently selected
+        for site in sites:
+            site['active'] = (site['name'] == config.site_id)
+        return sites
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to list sites: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        await client.disconnect()
+
+
+@router.post("/sites/switch", response_model=SuccessResponse)
+async def switch_site(
+    request: SiteSwitchRequest,
+    db: AsyncSession = Depends(get_db_session)
+):
+    """
+    Switch the active site. Updates the saved config and invalidates
+    the shared session so all tools reconnect to the new site.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    from shared import cache
+    from shared.unifi_session import invalidate_shared_client
+
+    result = await db.execute(select(UniFiConfig).where(UniFiConfig.id == 1))
+    config = result.scalar_one_or_none()
+
+    if not config:
+        raise HTTPException(status_code=404, detail="UniFi configuration not found")
+
+    old_site = config.site_id
+    config.site_id = request.site_id
+    await db.commit()
+
+    # Invalidate everything so tools pick up the new site
+    cache.invalidate_all()
+    await invalidate_shared_client()
+
+    logger.info(f"Switched site from '{old_site}' to '{request.site_id}'")
+    return SuccessResponse(
+        success=True,
+        message=f"Switched to site '{request.site_id}'"
+    )

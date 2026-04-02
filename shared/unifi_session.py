@@ -79,13 +79,15 @@ async def get_shared_client() -> Optional[UniFiClient]:
             return None
 
         # Create and connect client
+        # Pass stored is_unifi_os to skip auto-detection on reconnect
         client = UniFiClient(
             host=unifi_config.controller_url,
             username=unifi_config.username,
             password=password,
             api_key=api_key,
             site=unifi_config.site_id,
-            verify_ssl=unifi_config.verify_ssl
+            verify_ssl=unifi_config.verify_ssl,
+            is_unifi_os=unifi_config.is_unifi_os if unifi_config.is_unifi_os is not None else None
         )
 
         connected = await client.connect()

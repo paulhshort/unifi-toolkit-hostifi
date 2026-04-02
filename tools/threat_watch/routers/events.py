@@ -554,7 +554,7 @@ async def debug_test_fetch(
 
         # Test v2 traffic-flows API (Network 10.x+) — test both payload formats
         if client.is_unifi_os:
-            v2_url = f"{client.host}/proxy/network/v2/api/site/{client.site}/traffic-flows"
+            v2_url = client._api_v2_url("traffic-flows")
 
             # Test 1: Filtered payload format (newer firmware)
             try:
@@ -658,10 +658,7 @@ async def debug_test_fetch(
 
         # Test legacy stat/ips/event API
         try:
-            if client.is_unifi_os:
-                url = f"{client.host}/proxy/network/api/s/{client.site}/stat/ips/event"
-            else:
-                url = f"{client.host}/api/s/{client.site}/stat/ips/event"
+            url = client._api_url("stat/ips/event")
 
             payload = {
                 "start": day_ago_ms,

@@ -33,6 +33,11 @@
                             <span class="update-icon">&#x2B06;</span>
                             <span class="update-text" id="update-text">Update</span>
                         </a>
+                        <div class="site-selector" id="site-selector-container" style="display: none;">
+                            <select id="site-selector" class="site-selector-dropdown" title="Switch UniFi Site">
+                                <option value="">Loading sites...</option>
+                            </select>
+                        </div>
                         <div class="theme-toggle">
                             <span class="theme-toggle-label" id="theme-label">Light</span>
                             <button class="theme-toggle-btn" id="theme-toggle" title="Toggle dark/light mode">
@@ -1412,6 +1417,63 @@
                 // Open in new tab
                 window.open(issueUrl, '_blank');
             });
+        })();
+
+        // Site Selector
+        (function() {
+            const container = document.getElementById('site-selector-container');
+            const selector = document.getElementById('site-selector');
+            if (!container || !selector) return;
+
+            async function loadSites() {
+                try {
+                    const resp = await fetch('/api/config/sites');
+                    if (!resp.ok) return; // Config not set up yet — hide selector
+                    const sites = await resp.json();
+                    if (!sites || sites.length <= 1) return; // Single site — no need for selector
+
+                    selector.innerHTML = '';
+                    sites.forEach(site => {
+                        const opt = document.createElement('option');
+                        opt.value = site.name;
+                        opt.textContent = site.desc || site.name;
+                        if (site.num_sta > 0) {
+                            opt.textContent += ` (${site.num_sta} clients)`;
+                        }
+                        if (site.active) opt.selected = true;
+                        selector.appendChild(opt);
+                    });
+                    container.style.display = 'flex';
+                } catch (e) {
+                    // Silently hide if sites can't be loaded
+                }
+            }
+
+            selector.addEventListener('change', async () => {
+                const newSite = selector.value;
+                if (!newSite) return;
+                try {
+                    selector.disabled = true;
+                    const resp = await fetch('/api/config/sites/switch', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ site_id: newSite })
+                    });
+                    if (resp.ok) {
+                        // Reload page to refresh all data for the new site
+                        window.location.reload();
+                    } else {
+                        selector.disabled = false;
+                    }
+                } catch (e) {
+                    selector.disabled = false;
+                }
+            });
+
+            // Load sites after system status confirms connection
+            window.addEventListener('systemStatusLoaded', () => loadSites(), { once: true });
+            // Fallback
+            setTimeout(() => loadSites(), 6000);
         })();
     </script>
 </body>

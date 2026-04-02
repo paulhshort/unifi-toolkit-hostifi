@@ -1,5 +1,8 @@
 """
-UniFi API client — supports UniFi OS controllers (Dream Machine, Cloud Key, etc.)
+UniFi API client — supports UniFi OS controllers and legacy standalone controllers.
+
+UniFi OS (UDM, UCG, etc.): /proxy/network/api/s/{site}/...
+Legacy/HostiFi (port 8443):  /api/s/{site}/...
 """
 from typing import Optional, Dict, List
 import aiohttp
@@ -166,8 +169,9 @@ def get_friendly_model_name(model_code: str) -> str:
 
 class UniFiClient:
     """
-    Client for interacting with UniFi OS controllers.
-    Supports API key or username/password authentication.
+    Client for interacting with UniFi controllers.
+    Supports both UniFi OS (UDM/UCG) and legacy standalone controllers (HostiFi, self-hosted).
+    Authentication: API key (UniFi OS only), or username/password (both types).
     """
 
     def __init__(
@@ -184,13 +188,13 @@ class UniFiClient:
         Initialize UniFi client
 
         Args:
-            host: UniFi controller URL (e.g., https://192.168.1.1)
+            host: UniFi controller URL (e.g., https://192.168.1.1 or https://m04032.hostifi.com:8443)
             username: UniFi username
             password: UniFi password
-            api_key: UniFi API key (preferred auth method)
+            api_key: UniFi API key (UniFi OS only)
             site: UniFi site ID (default: "default")
             verify_ssl: Whether to verify SSL certificates
-            is_unifi_os: Deprecated — always True. Kept for backward compatibility.
+            is_unifi_os: None=auto-detect, True=force UniFi OS, False=force legacy
         """
         self.host = host.rstrip('/')  # Remove trailing slash if present
         self.username = username
@@ -199,14 +203,30 @@ class UniFiClient:
         self.site = site
         self.verify_ssl = verify_ssl
         self._session: Optional[aiohttp.ClientSession] = None
-        self.is_unifi_os = True  # Only UniFi OS is supported
+        self.is_unifi_os = is_unifi_os  # None=auto-detect during connect()
         self._v2_uses_new_payload: Optional[bool] = None  # None=unknown, True/False=cached
+
+    def _api_url(self, path: str) -> str:
+        """Build full API URL with the correct prefix for controller type.
+
+        UniFi OS:  {host}/proxy/network/api/s/{site}/{path}
+        Legacy:    {host}/api/s/{site}/{path}
+        """
+        if self.is_unifi_os or self.is_unifi_os is None:
+            return f"{self.host}/proxy/network/api/s/{self.site}/{path}"
+        return f"{self.host}/api/s/{self.site}/{path}"
+
+    def _api_v2_url(self, path: str) -> str:
+        """Build v2 API URL (UniFi OS only — v2 endpoints don't exist on legacy)."""
+        return f"{self.host}/proxy/network/v2/api/site/{self.site}/{path}"
 
     async def connect(self) -> bool:
         """
-        Connect to the UniFi OS controller.
+        Connect to the UniFi controller.
 
-        Uses API key auth if provided, otherwise username/password.
+        Auto-detects controller type (UniFi OS vs legacy standalone) unless
+        is_unifi_os was explicitly set. Uses API key auth if provided (UniFi OS
+        only), otherwise username/password with auto-detection.
 
         Returns:
             True if connection successful, False otherwise
@@ -217,7 +237,6 @@ class UniFiClient:
             logger.debug(f"Site: {self.site}, Verify SSL: {self.verify_ssl}")
 
             # Create aiohttp session
-            # ssl=False disables all SSL verification (for self-signed certs)
             ssl_param = False if not self.verify_ssl else None
             if not self.verify_ssl:
                 logger.debug("SSL verification disabled")
@@ -228,22 +247,34 @@ class UniFiClient:
             if self.api_key:
                 headers['X-API-KEY'] = self.api_key
 
-            # Use cookie_jar to persist session cookies for UniFi OS login
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 headers=headers,
                 cookie_jar=aiohttp.CookieJar(unsafe=True)
             )
 
-            # API key auth
+            # API key auth (UniFi OS only)
             if self.api_key:
+                self.is_unifi_os = True
                 return await self._connect_unifi_os_api_key()
 
-            # Username/password auth
+            # If controller type is already known, skip detection
+            if self.is_unifi_os is False:
+                logger.debug("Known legacy controller, using legacy login directly")
+                legacy_result = await self._try_legacy_login()
+                if legacy_result == "success":
+                    logger.info(f"Successfully connected to legacy controller at {self.host}")
+                    return True
+                logger.error(f"Legacy login failed: {legacy_result}")
+                await self.disconnect()
+                return False
+
+            # Username/password auth — try UniFi OS first, fall back to legacy
             logger.debug("Trying UniFi OS authentication...")
             unifi_os_result = await self._try_unifi_os_login()
 
             if unifi_os_result == "success":
+                self.is_unifi_os = True
                 logger.info(f"Successfully connected to UniFi OS at {self.host}")
                 return True
             elif unifi_os_result == "auth_failed":
@@ -251,8 +282,20 @@ class UniFiClient:
                 await self.disconnect()
                 return False
 
-            # UniFi OS endpoint not found (404)
-            logger.error("Failed to connect - this does not appear to be a UniFi OS controller")
+            # UniFi OS endpoint not found — try legacy standalone login
+            logger.debug("Not UniFi OS, trying legacy standalone login...")
+            legacy_result = await self._try_legacy_login()
+
+            if legacy_result == "success":
+                self.is_unifi_os = False
+                logger.info(f"Successfully connected to legacy controller at {self.host}")
+                return True
+            elif legacy_result == "auth_failed":
+                logger.error("Legacy controller authentication failed - invalid credentials")
+                await self.disconnect()
+                return False
+
+            logger.error("Failed to connect - neither UniFi OS nor legacy controller responded")
             await self.disconnect()
             return False
 
@@ -264,7 +307,7 @@ class UniFiClient:
 
     async def _connect_unifi_os_api_key(self) -> bool:
         """Connect to UniFi OS using API key authentication."""
-        test_url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+        test_url = self._api_url("stat/device")
         try:
             async with self._session.get(test_url) as resp:
                 if resp.status != 200:
@@ -325,7 +368,7 @@ class UniFiClient:
                     self._session.headers.update({'X-CSRF-Token': csrf_token})
 
             # Test the connection by getting devices
-            test_url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            test_url = self._api_url("stat/device")
             async with self._session.get(test_url) as resp:
                 if resp.status != 200:
                     logger.debug(f"UniFi OS API test failed after login: {resp.status}")
@@ -340,7 +383,7 @@ class UniFiClient:
     async def _verify_unifi_os(self) -> bool:
         """Check if this is actually UniFi OS by probing a UniFi OS-only endpoint."""
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
             async with self._session.get(url) as resp:
                 # UniFi OS returns 401 (needs auth) or 200; legacy returns 404
                 is_unifi_os = resp.status != 404
@@ -349,6 +392,93 @@ class UniFiClient:
         except aiohttp.ClientError as e:
             logger.debug(f"UniFi OS verification failed: {e}")
             return False
+
+    async def _try_legacy_login(self) -> str:
+        """
+        Try to login via legacy standalone controller endpoint (/api/login).
+
+        Used by HostiFi, self-hosted Network Application, Cloud Key Gen1, etc.
+        These controllers use 'unifises' cookie for session auth.
+
+        Returns:
+            "success" - Login successful
+            "auth_failed" - Endpoint exists but credentials wrong
+            "not_found" - Endpoint doesn't exist
+        """
+        login_url = f"{self.host}/api/login"
+        login_payload = {
+            "username": self.username,
+            "password": self.password,
+            "remember": True,
+            "strict": True
+        }
+
+        try:
+            async with self._session.post(login_url, json=login_payload) as resp:
+                if resp.status == 404:
+                    logger.debug("Legacy login endpoint not found (404)")
+                    return "not_found"
+
+                if resp.status == 400:
+                    # Legacy controllers return 400 for bad credentials
+                    logger.debug("Legacy login failed: bad credentials (400)")
+                    return "auth_failed"
+
+                if resp.status != 200:
+                    logger.debug(f"Legacy login failed: {resp.status}")
+                    return "auth_failed"
+
+                # Verify the session works by hitting a data endpoint
+                test_url = f"{self.host}/api/s/{self.site}/stat/device"
+                async with self._session.get(test_url) as test_resp:
+                    if test_resp.status != 200:
+                        logger.debug(f"Legacy API test failed after login: {test_resp.status}")
+                        return "auth_failed"
+
+                return "success"
+
+        except aiohttp.ClientError as e:
+            logger.debug(f"Legacy login connection error: {e}")
+            return "not_found"
+
+    async def get_sites(self) -> List[Dict]:
+        """
+        Get list of sites from the controller.
+
+        Returns:
+            List of site dictionaries with: name, desc, _id, role
+        """
+        if not self._session:
+            raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
+
+        try:
+            if self.is_unifi_os:
+                url = f"{self.host}/proxy/network/api/self/sites"
+            else:
+                url = f"{self.host}/api/self/sites"
+
+            async with self._session.get(url) as resp:
+                if resp.status != 200:
+                    logger.error(f"Failed to get sites: {resp.status}")
+                    return []
+
+                data = await resp.json()
+                sites = data.get('data', [])
+                logger.info(f"Retrieved {len(sites)} sites from controller")
+                return [
+                    {
+                        'name': site.get('name', ''),
+                        'desc': site.get('desc', site.get('name', '')),
+                        '_id': site.get('_id', ''),
+                        'role': site.get('role', ''),
+                        'num_sta': site.get('health', [{}])[0].get('num_sta', 0) if site.get('health') else 0,
+                    }
+                    for site in sites
+                ]
+
+        except Exception as e:
+            logger.error(f"Failed to get sites: {e}")
+            return []
 
     async def disconnect(self):
         """
@@ -369,7 +499,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/sta"
+            url = self._api_url("stat/sta")
             async with self._session.get(url) as resp:
                 if resp.status != 200:
                     logger.error(f"Failed to get clients: {resp.status}")
@@ -453,7 +583,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
             async with self._session.get(url) as resp:
                 if resp.status != 200:
                     logger.error(f"Failed to get devices: {resp.status}")
@@ -515,7 +645,7 @@ class UniFiClient:
             # Not found by device MAC - check all devices including their radio BSSIDs
             # This handles gateways with built-in radios (UDR, UDM, UDM SE) where
             # clients report the radio BSSID, not the device MAC
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -564,7 +694,7 @@ class UniFiClient:
         try:
             normalized_mac = sw_mac.lower().replace("-", ":").replace(".", ":")
 
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -597,7 +727,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/cmd/stamgr"
+            url = self._api_url("cmd/stamgr")
 
             payload = {
                 "cmd": "block-sta",
@@ -630,7 +760,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/cmd/stamgr"
+            url = self._api_url("cmd/stamgr")
 
             payload = {
                 "cmd": "unblock-sta",
@@ -663,7 +793,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/rest/user"
+            url = self._api_url("rest/user")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -695,7 +825,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/rest/user"
+            url = self._api_url("rest/user")
 
             # First, find the user ID for this MAC
             async with self._session.get(url) as resp:
@@ -887,7 +1017,7 @@ class UniFiClient:
             destination_network_id, destination_domain, destination_zone_id,
             destination_region, in_network_id, out_network_id
         """
-        url = f"{self.host}/proxy/network/v2/api/site/{self.site}/traffic-flows"
+        url = self._api_v2_url("traffic-flows")
 
         try:
             all_events = []
@@ -979,7 +1109,7 @@ class UniFiClient:
         Fallback for older firmware that doesn't support the filtered format.
         Requires client-side filtering for IPS events.
         """
-        url = f"{self.host}/proxy/network/v2/api/site/{self.site}/traffic-flows"
+        url = self._api_v2_url("traffic-flows")
 
         try:
             all_events = []
@@ -1056,16 +1186,17 @@ class UniFiClient:
         if not self._session:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
-        # Try the v2 traffic-flows API first (Network 10.x)
-        v2_events = await self.get_traffic_flows(
-            timestamp_from=start,
-            timestamp_to=end,
-            max_events=min(limit, 1000)
-        )
-        if v2_events:
-            logger.info(f"Using v2 traffic-flows API - got {len(v2_events)} IPS events")
-            return v2_events
-        logger.debug("v2 traffic-flows returned no events, trying legacy endpoint")
+        # v2 traffic-flows API only exists on UniFi OS
+        if self.is_unifi_os:
+            v2_events = await self.get_traffic_flows(
+                timestamp_from=start,
+                timestamp_to=end,
+                max_events=min(limit, 1000)
+            )
+            if v2_events:
+                logger.info(f"Using v2 traffic-flows API - got {len(v2_events)} IPS events")
+                return v2_events
+            logger.debug("v2 traffic-flows returned no events, trying legacy endpoint")
 
         # Fall back to legacy stat/ips/event endpoint
         try:
@@ -1079,7 +1210,7 @@ class UniFiClient:
                 "_limit": limit
             }
 
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/ips/event"
+            url = self._api_url("stat/ips/event")
 
             logger.debug(f"Fetching IPS events from legacy endpoint: {url}")
             logger.debug(f"IPS events payload: {payload}")
@@ -1151,7 +1282,7 @@ class UniFiClient:
             }
 
             # Get all devices
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -1263,7 +1394,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/health"
+            url = self._api_url("stat/health")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -1388,7 +1519,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -1440,7 +1571,7 @@ class UniFiClient:
         }
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -1527,7 +1658,7 @@ class UniFiClient:
         }
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/rest/setting"
+            url = self._api_url("rest/setting")
 
             async with self._session.get(url) as resp:
                 if resp.status == 200:
@@ -1583,7 +1714,9 @@ class UniFiClient:
                 "connected": True,
                 "client_count": len(clients),
                 "ap_count": len(aps),
-                "site": self.site
+                "site": self.site,
+                "is_unifi_os": self.is_unifi_os,
+                "controller_type": "UniFi OS" if self.is_unifi_os else "Legacy/Standalone"
             }
 
         except Exception as e:
@@ -1635,7 +1768,7 @@ class UniFiClient:
             }
             endpoint_interval = interval_map.get(interval, "hourly")
 
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/report/{endpoint_interval}.site"
+            url = self._api_url(f"stat/report/{endpoint_interval}.site")
 
             logger.debug(f"Requesting site stats from: {url}")
             logger.debug(f"Payload: {payload}")
@@ -1703,7 +1836,7 @@ class UniFiClient:
             raise RuntimeError("Not connected to UniFi controller. Call connect() first.")
 
         try:
-            url = f"{self.host}/proxy/network/api/s/{self.site}/stat/device"
+            url = self._api_url("stat/device")
 
             async with self._session.get(url) as resp:
                 if resp.status != 200:
